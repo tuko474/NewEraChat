@@ -1,20 +1,458 @@
-{
-  "name": "newerachat",
-  "private": true,
-  "version": "1.0.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "firebase": "^10.12.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
-  },
-  "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.1",
-    "vite": "^5.3.4"
-  }
+import { useState, useEffect, useRef, useCallback } from "react";
+
+const PALETTE = ["#FF6B6B","#FFD93D","#6BCB77","#4ECDC4","#A78BFA","#F97316","#38BDF8","#FB7185","#34D399","#FBBF24"];
+const EMOJI_REACTIONS = ["👍","❤️","😂","😮","😢","🔥","👏","🎉"];
+const DEFAULT_CHANNELS = [
+  { id:"general", name:"общий",  icon:"🏠" },
+  { id:"family",  name:"семья",  icon:"❤️" },
+  { id:"random",  name:"разное", icon:"🎲" },
+];
+
+const userColor = n => { let h=0; for(let c of n) h=(h*31+c.charCodeAt(0))&0xffff; return PALETTE[h%PALETTE.length]; };
+const dmKey     = (a,b) => "dm:" + [a,b].sort().join("::");
+const timeAgo   = ts => {
+  const d=Date.now()-ts;
+  if(d<60000) return "только что";
+  if(d<3600000) return Math.floor(d/60000)+" мин";
+  if(d<86400000) return Math.floor(d/3600000)+" ч";
+  return new Date(ts).toLocaleDateString("ru-RU",{day:"numeric",month:"short"});
+};
+
+const stor = {
+  get:  async(k,s=true)=>{ try{ const r=await window.storage.get(k,s); return r?JSON.parse(r.value):null; }catch{ return null; }},
+  set:  async(k,v,s=true)=>{ try{ await window.storage.set(k,JSON.stringify(v),s); }catch{} },
+  list: async(p,s=true)=>{ try{ const r=await window.storage.list(p,s); return r?.keys||[]; }catch{ return []; }},
+};
+
+function Avatar({name,size=30}){
+  return (
+    <div style={{width:size,height:size,borderRadius:"50%",background:userColor(name),
+      display:"flex",alignItems:"center",justifyContent:"center",
+      fontSize:size*0.43,fontWeight:800,color:"#fff",flexShrink:0,userSelect:"none",
+      letterSpacing:0}}>
+      {name[0].toUpperCase()}
+    </div>
+  );
+}
+
+function Section({label}){
+  return <div style={{padding:"14px 14px 5px",color:"#30304a",fontSize:10,letterSpacing:2,textTransform:"uppercase"}}>{label}</div>;
+}
+
+function NavItem({icon,label,active,unread,dot,onClick}){
+  return (
+    <button onClick={onClick} style={{
+      width:"100%",padding:"6px 14px",border:"none",cursor:"pointer",
+      background:active?"#1a1a2e":"transparent",
+      borderLeft:active?"3px solid #6e56cf":"3px solid transparent",
+      display:"flex",alignItems:"center",gap:8,textAlign:"left",
+      color:active?"#ebebf5":"#636380",fontSize:13,transition:"all .15s",fontFamily:"inherit"}}
+      onMouseEnter={e=>{ if(!active) e.currentTarget.style.background="#13132a"; }}
+      onMouseLeave={e=>{ if(!active) e.currentTarget.style.background="transparent"; }}>
+      <span style={{display:"flex",alignItems:"center",flexShrink:0}}>{icon}</span>
+      <span style={{flex:1,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{label}</span>
+      {dot!==undefined && <div style={{width:7,height:7,borderRadius:"50%",background:dot?"#4ecdc4":"#252540",flexShrink:0}}/>}
+      {unread>0 && <span style={{background:"#6e56cf",color:"#fff",borderRadius:10,fontSize:10,padding:"1px 6px",fontWeight:700}}>{unread}</span>}
+    </button>
+  );
+}
+
+// ── Login ──────────────────────────────────────────────────────
+function Login({onLogin}){
+  const [name,setName]=useState("");
+  useEffect(()=>{ const s=localStorage.getItem("fc_u"); if(s) onLogin(s); },[]);
+  return (
+    <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",
+      background:"#0b0b12",fontFamily:"'Courier New',monospace"}}>
+      <div style={{background:"#13131e",border:"1px solid #1e1e2e",borderRadius:18,
+        padding:"44px 36px",width:320,textAlign:"center",
+        boxShadow:"0 0 80px rgba(110,86,207,.2)"}}>
+        <div style={{fontSize:46,marginBottom:12}}>💬</div>
+        <h1 style={{color:"#ebebf5",fontSize:22,fontWeight:800,letterSpacing:1,margin:"0 0 6px"}}>NewEraChat</h1>
+        <p style={{color:"#444460",fontSize:13,margin:"0 0 28px"}}>Введите имя для входа</p>
+        <input value={name} onChange={e=>setName(e.target.value)}
+          onKeyDown={e=>e.key==="Enter"&&name.trim()&&onLogin(name.trim())}
+          placeholder="Ваше имя..." autoFocus
+          style={{width:"100%",padding:"11px 14px",borderRadius:10,border:"1px solid #222235",
+            background:"#0b0b12",color:"#ebebf5",fontSize:14,outline:"none",
+            boxSizing:"border-box",marginBottom:10,fontFamily:"inherit"}}/>
+        <button onClick={()=>name.trim()&&onLogin(name.trim())} style={{width:"100%",padding:"12px",
+          borderRadius:10,border:"none",background:"linear-gradient(135deg,#6e56cf,#9b78e0)",
+          color:"#fff",fontSize:14,fontWeight:800,cursor:"pointer",fontFamily:"inherit",letterSpacing:.5}}>
+          Войти
+        </button>
+        <p style={{color:"#1e1e32",fontSize:10,marginTop:18}}>⚠ Сообщения общие для всех пользователей артефакта</p>
+      </div>
+    </div>
+  );
+}
+
+// ── Chat ───────────────────────────────────────────────────────
+function Chat({me,onLogout}){
+  const [channels, setChannels]   = useState(DEFAULT_CHANNELS);
+  const [messages, setMessages]   = useState({});
+  const [active,   setActive]     = useState({type:"ch",id:"general"});
+  const [text,     setText]       = useState("");
+  const [reacOpen, setReacOpen]   = useState(null);
+  const [newCh,    setNewCh]      = useState("");
+  const [addingCh, setAddingCh]   = useState(false);
+  const [unread,   setUnread]     = useState({});
+  const [online,   setOnline]     = useState(new Set());
+  const [known,    setKnown]      = useState([]);
+  const [dmList,   setDmList]     = useState([]);
+  const bottomRef = useRef(null);
+  const inputRef  = useRef(null);
+
+  const convId = active.type==="ch" ? active.id : dmKey(me,active.id);
+
+  // ── опрос ──
+  const refresh = useCallback(async()=>{
+    // каналы
+    const savedCh = await stor.get("channels");
+    const chs = savedCh||DEFAULT_CHANNELS;
+    setChannels(chs);
+
+    // онлайн
+    const onlKeys = await stor.list("online:");
+    const onlSet=new Set(), knownSet=new Set([me]);
+    for(const k of onlKeys){
+      const ts=await stor.get(k); const u=k.replace("online:","");
+      knownSet.add(u);
+      if(ts&&Date.now()-ts<16000) onlSet.add(u);
+    }
+    setOnline(onlSet);
+    setKnown([...knownSet].filter(u=>u!==me));
+
+    // ЛС список
+    const dmKeys = await stor.list("dm:");
+    const dms=[];
+    for(const k of dmKeys){
+      if(!k.includes("::")) continue;
+      const pair=k.slice(3); const [a,b]=pair.split("::");
+      const peer=a===me?b:b===me?a:null;
+      if(!peer) continue;
+      const msgs=(await stor.get(k))||[];
+      if(!msgs.length) continue;
+      const last=msgs[msgs.length-1];
+      dms.push({peer,lastMsg:last.text,ts:last.ts});
+    }
+    dms.sort((a,b)=>b.ts-a.ts);
+    setDmList(dms);
+
+    // сообщения всех каналов + дм
+    const ids=[...chs.map(c=>c.id),...dms.map(d=>dmKey(me,d.peer))];
+    setMessages(prev=>{
+      const next={...prev};
+      (async()=>{
+        for(const id of ids){
+          const fresh=(await stor.get(id))||[];
+          const old=prev[id]||[];
+          next[id]=fresh;
+          if(id!==convId&&fresh.length>old.length){
+            setUnread(u=>({...u,[id]:(u[id]||0)+(fresh.length-old.length)}));
+          }
+        }
+        setMessages({...next});
+      })();
+      return next;
+    });
+  },[me,convId]);
+
+  const ping = useCallback(async()=>{
+    await stor.set(`online:${me}`,Date.now());
+  },[me]);
+
+  useEffect(()=>{
+    ping(); refresh();
+    const t=setInterval(()=>{ ping(); refresh(); },3500);
+    return ()=>clearInterval(t);
+  },[me]);
+
+  useEffect(()=>{ bottomRef.current?.scrollIntoView({behavior:"smooth"}); },[messages[convId]]);
+  useEffect(()=>{ setUnread(u=>{ const n={...u}; delete n[convId]; return n; }); inputRef.current?.focus(); },[convId]);
+
+  // ── действия ──
+  const send = async()=>{
+    if(!text.trim()) return;
+    const msg={id:`${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
+      author:me,text:text.trim(),ts:Date.now(),reactions:{}};
+    const cur=messages[convId]||[];
+    const upd=[...cur,msg];
+    setMessages(p=>({...p,[convId]:upd}));
+    setText("");
+    await stor.set(convId,upd);
+    // добавить в дм-список если ЛС
+    if(active.type==="dm"&&!dmList.find(d=>d.peer===active.id)){
+      setDmList(l=>[{peer:active.id,lastMsg:msg.text,ts:msg.ts},...l]);
+    }
+  };
+
+  const del = async(msgId)=>{
+    const upd=(messages[convId]||[]).filter(m=>m.id!==msgId);
+    setMessages(p=>({...p,[convId]:upd}));
+    await stor.set(convId,upd);
+  };
+
+  const react = async(msgId,emoji)=>{
+    const arr=[...(messages[convId]||[])];
+    const i=arr.findIndex(m=>m.id===msgId); if(i<0) return;
+    const m={...arr[i]},r={...m.reactions},u=r[emoji]?[...r[emoji]]:[];
+    const j=u.indexOf(me); j>=0?u.splice(j,1):u.push(me);
+    u.length?r[emoji]=u:delete r[emoji]; m.reactions=r; arr[i]=m;
+    setMessages(p=>({...p,[convId]:arr}));
+    setReacOpen(null);
+    await stor.set(convId,arr);
+  };
+
+  const addChannel = async()=>{
+    const id=newCh.trim().replace(/\s+/g,"-").toLowerCase();
+    if(!id||channels.find(c=>c.id===id)) return;
+    const icons=["💬","📌","🎯","💡","🌟","🎵","📸","🚀"];
+    const ch={id,name:id,icon:icons[channels.length%icons.length]};
+    const upd=[...channels,ch];
+    setChannels(upd); await stor.set("channels",upd);
+    setNewCh(""); setAddingCh(false); setActive({type:"ch",id});
+  };
+
+  const openDm = peer=>{
+    if(!dmList.find(d=>d.peer===peer)) setDmList(l=>[{peer,lastMsg:"",ts:Date.now()},...l]);
+    setActive({type:"dm",id:peer});
+  };
+
+  const msgs = messages[convId]||[];
+  const chName = active.type==="ch"?(channels.find(c=>c.id===active.id)?.name||active.id):active.id;
+
+  return (
+    <div style={{display:"flex",height:"100vh",background:"#0b0b12",fontFamily:"'Courier New',monospace",overflow:"hidden"}}>
+
+      {/* ══ САЙДБАР ══ */}
+      <div style={{width:230,background:"#0f0f1a",borderRight:"1px solid #1a1a2a",display:"flex",flexDirection:"column",flexShrink:0}}>
+
+        <div style={{padding:"15px 14px",borderBottom:"1px solid #1a1a2a",display:"flex",alignItems:"center",gap:9}}>
+          <span style={{fontSize:19}}>💬</span>
+          <span style={{color:"#ebebf5",fontWeight:800,fontSize:14,letterSpacing:1}}>NewEraChat</span>
+        </div>
+
+        <div style={{flex:1,overflowY:"auto"}}>
+          <Section label="Каналы"/>
+          {channels.map(ch=>(
+            <NavItem key={ch.id} icon={<span style={{fontSize:13}}>{ch.icon}</span>}
+              label={`# ${ch.name}`}
+              active={active.type==="ch"&&active.id===ch.id}
+              unread={unread[ch.id]||0}
+              onClick={()=>setActive({type:"ch",id:ch.id})}/>
+          ))}
+          {addingCh
+            ? <div style={{padding:"6px 12px"}}>
+                <input value={newCh} onChange={e=>setNewCh(e.target.value)}
+                  onKeyDown={e=>{if(e.key==="Enter")addChannel();if(e.key==="Escape")setAddingCh(false);}}
+                  placeholder="название..." autoFocus
+                  style={{width:"100%",padding:"5px 8px",background:"#0b0b12",border:"1px solid #222235",
+                    borderRadius:6,color:"#ebebf5",fontSize:12,outline:"none",boxSizing:"border-box",fontFamily:"inherit"}}/>
+              </div>
+            : <button onClick={()=>setAddingCh(true)} style={{width:"100%",padding:"6px 14px",border:"none",
+                cursor:"pointer",background:"transparent",display:"flex",alignItems:"center",gap:8,
+                color:"#2e2e48",fontSize:12,fontFamily:"inherit"}}>
+                ＋ <span>Новый канал</span>
+              </button>
+          }
+
+          <Section label="Личные сообщения"/>
+          {dmList.map(d=>{
+            const k=dmKey(me,d.peer);
+            return (
+              <NavItem key={d.peer} icon={<Avatar name={d.peer} size={20}/>}
+                label={d.peer}
+                active={active.type==="dm"&&active.id===d.peer}
+                unread={unread[k]||0}
+                dot={online.has(d.peer)}
+                onClick={()=>openDm(d.peer)}/>
+            );
+          })}
+
+          <Section label={`Онлайн · ${online.size}`}/>
+          {[...online,...known.filter(u=>!online.has(u))].slice(0,10).map(u=>(
+            <button key={u} onClick={()=>openDm(u)} style={{
+              width:"100%",padding:"6px 12px",border:"none",cursor:"pointer",
+              background:"transparent",display:"flex",alignItems:"center",gap:8,fontFamily:"inherit"}}
+              onMouseEnter={e=>e.currentTarget.style.background="#13132a"}
+              onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+              <div style={{position:"relative",flexShrink:0}}>
+                <Avatar name={u} size={22}/>
+                {online.has(u)&&<div style={{position:"absolute",bottom:0,right:0,width:7,height:7,
+                  borderRadius:"50%",background:"#4ecdc4",border:"1.5px solid #0f0f1a"}}/>}
+              </div>
+              <span style={{color:"#5a5a78",fontSize:12,flex:1,textAlign:"left",
+                whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{u}</span>
+              <span style={{color:"#282840",fontSize:10,flexShrink:0}}>↗ ЛС</span>
+            </button>
+          ))}
+        </div>
+
+        {/* мой профиль */}
+        <div style={{padding:"12px 14px",borderTop:"1px solid #1a1a2a",display:"flex",alignItems:"center",gap:10}}>
+          <div style={{position:"relative",flexShrink:0}}>
+            <Avatar name={me} size={28}/>
+            <div style={{position:"absolute",bottom:0,right:0,width:8,height:8,
+              borderRadius:"50%",background:"#4ecdc4",border:"1.5px solid #0f0f1a"}}/>
+          </div>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{color:"#ebebf5",fontSize:12,fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{me}</div>
+            <button onClick={()=>{ onLogout(); }} style={{background:"none",border:"none",color:"#30304a",fontSize:10,cursor:"pointer",padding:0,fontFamily:"inherit"}}>выйти</button>
+          </div>
+        </div>
+      </div>
+
+      {/* ══ ЧЁРНАЯ ПОЛОСА ══ */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+
+        {/* шапка */}
+        <div style={{padding:"12px 20px",borderBottom:"1px solid #1a1a2a",
+          display:"flex",alignItems:"center",gap:12,background:"#0b0b12"}}>
+          {active.type==="dm"
+            ? <>
+                <div style={{position:"relative"}}>
+                  <Avatar name={active.id} size={32}/>
+                  {online.has(active.id)&&<div style={{position:"absolute",bottom:0,right:0,
+                    width:9,height:9,borderRadius:"50%",background:"#4ecdc4",border:"2px solid #0b0b12"}}/>}
+                </div>
+                <div>
+                  <div style={{color:"#ebebf5",fontWeight:700,fontSize:15}}>{active.id}</div>
+                  <div style={{color:online.has(active.id)?"#4ecdc4":"#383854",fontSize:11}}>
+                    {online.has(active.id)?"● в сети":"○ не в сети"}
+                  </div>
+                </div>
+                <div style={{marginLeft:"auto",background:"#13132a",border:"1px solid #1e1e30",
+                  borderRadius:8,padding:"4px 10px",fontSize:11,color:"#5a5a78"}}>🔒 Личный диалог</div>
+              </>
+            : <>
+                <span style={{fontSize:18}}>{channels.find(c=>c.id===active.id)?.icon||"💬"}</span>
+                <span style={{color:"#ebebf5",fontWeight:700,fontSize:15}}># {chName}</span>
+                <span style={{color:"#28283e",fontSize:12,marginLeft:"auto"}}>{msgs.length} сообщ.</span>
+              </>
+          }
+        </div>
+
+        {/* сообщения */}
+        <div style={{flex:1,overflowY:"auto",padding:"16px 20px"}} onClick={()=>setReacOpen(null)}>
+          {msgs.length===0&&(
+            <div style={{textAlign:"center",color:"#28283e",marginTop:70}}>
+              <div style={{fontSize:38,marginBottom:10}}>{active.type==="dm"?"🔒":"👋"}</div>
+              <div style={{fontSize:14}}>
+                {active.type==="dm"?`Начало вашего диалога с ${active.id}`:"Это начало канала. Напишите что-нибудь!"}
+              </div>
+            </div>
+          )}
+
+          {msgs.map((msg,i)=>{
+            const isMe=msg.author===me;
+            const newSrc=i===0||msgs[i-1].author!==msg.author;
+            return (
+              <div key={msg.id} style={{display:"flex",gap:10,marginBottom:newSrc?12:3,
+                marginTop:newSrc&&i>0?8:0,alignItems:"flex-start",
+                flexDirection:isMe?"row-reverse":"row"}}>
+
+                <div style={{opacity:newSrc?1:0,flexShrink:0,pointerEvents:"none"}}>
+                  <Avatar name={msg.author}/>
+                </div>
+
+                <div style={{maxWidth:"62%",minWidth:0}}>
+                  {newSrc&&(
+                    <div style={{display:"flex",alignItems:"baseline",gap:8,marginBottom:3,
+                      flexDirection:isMe?"row-reverse":"row"}}>
+                      <span style={{color:userColor(msg.author),fontSize:12,fontWeight:700}}>
+                        {isMe?"Вы":msg.author}
+                      </span>
+                      <span style={{color:"#28283e",fontSize:10}}>{timeAgo(msg.ts)}</span>
+                    </div>
+                  )}
+
+                  <div style={{position:"relative"}}>
+                    <div onContextMenu={e=>{e.preventDefault();setReacOpen(msg.id);}}
+                      style={{background:isMe?"linear-gradient(135deg,#6e56cf,#9b78e0)":"#161624",
+                        border:isMe?"none":"1px solid #202030",
+                        borderRadius:isMe?"16px 4px 16px 16px":"4px 16px 16px 16px",
+                        padding:"9px 14px",color:"#ebebf5",fontSize:14,lineHeight:1.55,
+                        wordBreak:"break-word",whiteSpace:"pre-wrap",cursor:"default"}}>
+                      {msg.text}
+                    </div>
+
+                    {Object.keys(msg.reactions||{}).length>0&&(
+                      <div style={{display:"flex",flexWrap:"wrap",gap:4,marginTop:4,
+                        justifyContent:isMe?"flex-end":"flex-start"}}>
+                        {Object.entries(msg.reactions).map(([em,users])=>(
+                          <button key={em} onClick={()=>react(msg.id,em)} style={{
+                            background:users.includes(me)?"#2a1e4a":"#161624",
+                            border:users.includes(me)?"1px solid #6e56cf":"1px solid #202030",
+                            borderRadius:20,padding:"2px 8px",cursor:"pointer",fontSize:12,
+                            color:"#ebebf5",display:"flex",alignItems:"center",gap:4,fontFamily:"inherit"}}>
+                            {em}<span style={{fontSize:10,color:"#6060808"}}>{users.length}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {reacOpen===msg.id&&(
+                      <div onClick={e=>e.stopPropagation()} style={{
+                        position:"absolute",bottom:"calc(100% + 6px)",[isMe?"right":"left"]:0,
+                        background:"#161624",border:"1px solid #202030",borderRadius:12,
+                        padding:"6px 8px",display:"flex",gap:4,zIndex:100,
+                        boxShadow:"0 6px 28px rgba(0,0,0,.6)"}}>
+                        {EMOJI_REACTIONS.map(em=>(
+                          <button key={em} onClick={()=>react(msg.id,em)} style={{
+                            background:"none",border:"none",cursor:"pointer",fontSize:18,
+                            padding:"2px 4px",borderRadius:6,lineHeight:1}}
+                            onMouseEnter={e=>e.target.style.transform="scale(1.35)"}
+                            onMouseLeave={e=>e.target.style.transform="scale(1)"}>
+                            {em}
+                          </button>
+                        ))}
+                        {isMe&&(
+                          <button onClick={()=>{del(msg.id);setReacOpen(null);}} style={{
+                            background:"#2a1020",border:"1px solid #3a1a28",borderRadius:6,
+                            cursor:"pointer",fontSize:12,color:"#ff6b6b",
+                            padding:"2px 8px",marginLeft:4,fontFamily:"inherit"}}>🗑 удалить</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+          <div ref={bottomRef}/>
+        </div>
+
+        {/* ввод */}
+        <div style={{padding:"10px 20px 14px",borderTop:"1px solid #1a1a2a",background:"#0b0b12"}}>
+          <div style={{display:"flex",gap:10,background:"#161624",border:"1px solid #202030",
+            borderRadius:14,padding:"8px 12px",alignItems:"flex-end"}}>
+            <textarea ref={inputRef} value={text} onChange={e=>setText(e.target.value)}
+              onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}}}
+              placeholder={active.type==="dm"?`Написать ${active.id}...`:`Написать в #${chName}...`}
+              rows={1}
+              style={{flex:1,background:"transparent",border:"none",outline:"none",
+                color:"#ebebf5",fontSize:14,resize:"none",fontFamily:"inherit",
+                lineHeight:1.5,maxHeight:120,overflowY:"auto"}}/>
+            <button onClick={send} disabled={!text.trim()} style={{
+              background:text.trim()?"linear-gradient(135deg,#6e56cf,#9b78e0)":"#1a1a2a",
+              border:"none",borderRadius:10,width:34,height:34,cursor:text.trim()?"pointer":"default",
+              display:"flex",alignItems:"center",justifyContent:"center",fontSize:16,
+              flexShrink:0,transition:"all .2s"}}>➤</button>
+          </div>
+          <div style={{color:"#22223a",fontSize:10,marginTop:5,paddingLeft:4}}>
+            Enter — отправить · Shift+Enter — перенос · ПКМ на сообщении — реакция / удалить
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function App(){
+  const [me,setMe]=useState("");
+  const login = n=>{ setMe(n); localStorage.setItem("fc_u",n); };
+  const logout = ()=>{ setMe(""); localStorage.removeItem("fc_u"); };
+  if(!me) return <Login onLogin={login}/>;
+  return <Chat me={me} onLogout={logout}/>;
 }
